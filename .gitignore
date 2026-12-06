@@ -1,0 +1,7 @@
+# Build outputs & local state
+/target/
+/vendor/
+*.log
+*.bak
+config.toml
+.portable
