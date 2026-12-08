@@ -3,6 +3,7 @@
 mod assets;
 mod autostart;
 mod config;
+mod dns_relay;
 mod elevate;
 mod engine;
 mod net_tweaks;
@@ -50,13 +51,13 @@ fn attach_parent_console_if_cli() {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let force_portable = args.iter().any(|a| a == "--portable");
-    let no_autoconnect = args.iter().any(|a| a == "--no-autoconnect");
+    let auto_connect = args.iter().any(|a| a == "--autoconnect");
     let start_minimized = args.iter().any(|a| a == "--minimized");
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         attach_parent_console_if_cli();
         println!(
-            "Sidestep-GT\nFlags:\n  --portable              Store config/bin next to exe\n  --minimized             Start hidden in the system tray\n  --no-autoconnect        Start in Disconnected state\n  --probe-only            Run TLS/STUN/Torrent probes and exit\n  --optimize-qbit         Apply qBittorrent encryption/port settings\n  --install-autostart     Register elevated Task Scheduler logon entry\n  --uninstall-autostart   Remove Task Scheduler logon entry"
+            "Sidestep-GT\nFlags:\n  --portable              Store config/bin next to exe\n  --minimized             Start hidden in the system tray\n  --autoconnect           Connect immediately on startup\n  --probe-only            Run TLS/STUN/Torrent probes and exit\n  --optimize-qbit         Apply qBittorrent encryption/port settings\n  --install-autostart     Register elevated Task Scheduler logon entry\n  --uninstall-autostart   Remove Task Scheduler logon entry"
         );
         return;
     }
@@ -130,6 +131,8 @@ fn main() {
         return;
     };
 
+    dns_relay::recover_stale_dns_backup(&paths.data_dir);
+
     let assets = AssetStore::new(paths.bin_dir.clone());
     if let Err(e) = assets.extract_all() {
         show_fatal_error(&format!("Asset extraction error: {e}"));
@@ -153,8 +156,8 @@ fn main() {
     };
 
     let tray_hwnd_raw = tray_hwnd as isize;
-    let (tx, snapshot, sup_handle) =
-        spawn_supervisor(cfg.clone(), paths.clone(), assets, !no_autoconnect, move || {
+    let (tx, snapshot, cancel_tuning, sup_handle) =
+        spawn_supervisor(cfg.clone(), paths.clone(), assets, auto_connect, move || {
             unsafe {
                 PostMessageW(tray_hwnd_raw as _, WM_SUPERVISOR_NOTIFY, 0, 0);
             }
@@ -163,6 +166,7 @@ fn main() {
     let main_hwnd = match create_main_window(
         tx.clone(),
         snapshot.clone(),
+        cancel_tuning.clone(),
         paths.clone(),
         cfg.qbit_port,
         tray_hwnd,
@@ -170,13 +174,20 @@ fn main() {
     ) {
         Ok(h) => h,
         Err(e) => {
-            attach_parent_console_if_cli();
-            eprintln!("{e}");
+            show_fatal_error(&e);
             std::process::exit(1);
         }
     };
 
-    run_tray_loop(tray_hwnd, main_hwnd, tx.clone(), snapshot, paths, cfg.qbit_port);
+    run_tray_loop(
+        tray_hwnd,
+        main_hwnd,
+        tx.clone(),
+        snapshot,
+        cancel_tuning,
+        paths,
+        cfg.qbit_port,
+    );
     let _ = tx.send(SupervisorCmd::Shutdown);
     let _ = sup_handle.join();
 }

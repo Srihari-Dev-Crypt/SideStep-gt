@@ -1,6 +1,7 @@
 use crate::config::{BypassMode, Config, NetworkCacheEntry};
 use crate::probe::latency::LatencyStats;
 use crate::probe::{ProbeOutcome, ProbeReport};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidatePlan {
@@ -92,6 +93,7 @@ pub enum TuneResult {
         reason: String,
         benchmark_entries: Vec<RouteBenchmarkEntry>,
     },
+    Cancelled,
 }
 
 pub fn build_candidate_ladder(
@@ -201,6 +203,7 @@ pub fn run_tuning_ladder<S, P, L>(
     candidates: &[CandidatePlan],
     cfg: &Config,
     benchmark_all_low_jitter: bool,
+    cancel: Option<&AtomicBool>,
     mut start_candidate: S,
     mut probe_fn: P,
     mut latency_fn: L,
@@ -217,6 +220,9 @@ where
     let mut records: Vec<(CandidatePlan, Option<LatencyStats>, bool)> = Vec::new();
 
     for plan in candidates {
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return TuneResult::Cancelled;
+        }
         // Once we already found a passing low-jitter route, don't degrade into HTTP/2 fallback
         if best_full.is_some() && !plan.is_low_jitter_tier() {
             break;
@@ -226,6 +232,10 @@ where
             last_error = Some(err);
             records.push((plan.clone(), None, false));
             continue;
+        }
+
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return TuneResult::Cancelled;
         }
 
         let report = probe_fn();
@@ -378,6 +388,7 @@ mod tests {
             &ladder,
             &cfg,
             true,
+            None,
             |p| {
                 started.push(p.clone());
                 Ok(())
@@ -442,5 +453,31 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn tuning_stops_immediately_when_cancelled() {
+        let cfg = Config::default();
+        let ladder = build_candidate_ladder(&cfg, None, false);
+        let cancel = AtomicBool::new(true);
+        let mut started = 0usize;
+        let res = run_tuning_ladder(
+            &ladder,
+            &cfg,
+            false,
+            Some(&cancel),
+            |_| {
+                started += 1;
+                Ok(())
+            },
+            || ProbeReport {
+                tls: ProbeOutcome::Passed,
+                stun: ProbeOutcome::Passed,
+                torrent: ProbeOutcome::Passed,
+            },
+            LatencyStats::unreachable,
+        );
+        assert!(matches!(res, TuneResult::Cancelled));
+        assert_eq!(started, 0);
     }
 }

@@ -2,6 +2,7 @@ use crate::assets::AssetStore;
 use crate::config::{
     current_network_key, list_physical_interfaces, AppPaths, BypassMode, Config, NetworkCacheEntry,
 };
+use crate::dns_relay::{ensure_dns_shield_if_needed, DnsShieldHandle};
 use crate::elevate::is_process_running;
 use crate::engine::EngineHandle;
 use crate::probe::latency::{measure_stun_latency, LatencyStats};
@@ -9,6 +10,7 @@ use crate::probe::{run_full_probe, ProbeReport};
 use crate::tuner::{
     build_candidate_ladder, run_tuning_ladder, CandidatePlan, RouteBenchmarkEntry, TuneResult,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,11 +66,17 @@ pub fn spawn_supervisor<F>(
     assets: AssetStore,
     auto_connect: bool,
     on_ui_update: F,
-) -> (Sender<SupervisorCmd>, SnapshotHandle, std::thread::JoinHandle<()>)
+) -> (
+    Sender<SupervisorCmd>,
+    SnapshotHandle,
+    Arc<AtomicBool>,
+    std::thread::JoinHandle<()>,
+)
 where
     F: Fn() + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<SupervisorCmd>();
+    let cancel_tuning = Arc::new(AtomicBool::new(false));
     let relays = initial_cfg.all_relays();
     let snapshot = Arc::new(Mutex::new(UiSnapshot {
         status: TrayStatusKind::Stopped,
@@ -91,11 +99,21 @@ where
     }));
 
     let snap_clone = Arc::clone(&snapshot);
+    let cancel_clone = Arc::clone(&cancel_tuning);
     let handle = std::thread::spawn(move || {
-        supervisor_loop(initial_cfg, paths, assets, auto_connect, rx, snap_clone, on_ui_update);
+        supervisor_loop(
+            initial_cfg,
+            paths,
+            assets,
+            auto_connect,
+            rx,
+            snap_clone,
+            cancel_clone,
+            on_ui_update,
+        );
     });
 
-    (tx, snapshot, handle)
+    (tx, snapshot, cancel_tuning, handle)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -155,6 +173,7 @@ fn supervisor_loop<F: Fn()>(
     auto_connect: bool,
     rx: Receiver<SupervisorCmd>,
     snapshot: SnapshotHandle,
+    cancel_tuning: Arc<AtomicBool>,
     notify: F,
 ) {
     let mut engine = match EngineHandle::new() {
@@ -180,11 +199,13 @@ fn supervisor_loop<F: Fn()>(
 
     let mut desired_connected = auto_connect;
     let mut active_plan: Option<CandidatePlan> = None;
+    let mut dns_shield: Option<DnsShieldHandle> = None;
     let mut last_probe_at = Instant::now();
     let mut last_valorant_active = is_process_running("VALORANT-Win64-Shipping.exe");
     let has_winws = AssetStore::is_embedded("winws.exe") || assets.path_for("winws.exe").exists();
 
     let connect_and_tune = |engine: &mut EngineHandle,
+                            dns_shield: &mut Option<DnsShieldHandle>,
                             cfg: &mut Config,
                             active_plan: &mut Option<CandidatePlan>,
                             benchmark_all: bool,
@@ -235,16 +256,41 @@ fn supervisor_loop<F: Fn()>(
         let prev_plan = active_plan.clone();
         let probe_timeout = Duration::from_secs(3);
 
+        cancel_tuning.store(false, Ordering::Relaxed);
+        let _ = ensure_dns_shield_if_needed(dns_shield, &paths.data_dir);
         let result = run_tuning_ladder(
             &ladder,
             cfg,
             benchmark_all,
+            Some(cancel_tuning.as_ref()),
             |plan| engine.start_plan(plan, cfg, &paths, &assets),
             || run_full_probe(&cfg.targets, probe_timeout),
             || measure_latency_for_cfg(cfg),
         );
 
         match result {
+            TuneResult::Cancelled => {
+                engine.stop();
+                if let Some(mut dns) = dns_shield.take() {
+                    dns.stop();
+                }
+                *active_plan = None;
+                push_snapshot(
+                    &snapshot,
+                    &notify,
+                    TrayStatusKind::Stopped,
+                    false,
+                    "Stopped",
+                    "Traffic-Only tunnel is off",
+                    "None",
+                    None,
+                    None,
+                    valo_active,
+                    cfg,
+                    None,
+                );
+                false
+            }
             TuneResult::Found {
                 plan,
                 report,
@@ -255,7 +301,10 @@ fn supervisor_loop<F: Fn()>(
                 if let Ok(mut guard) = snapshot.lock() {
                     guard.benchmark_results = benchmark_entries;
                 }
-                let desc = plan.describe(cfg);
+                let mut desc = plan.describe(cfg);
+                if dns_shield.is_some() {
+                    desc.push_str(" + DNS Shield");
+                }
                 let (ttl, fooling) = match &plan {
                     CandidatePlan::DirectDpi { ttl, fooling } => (*ttl, fooling.clone()),
                     _ => (3, "badsum".to_string()),
@@ -351,6 +400,9 @@ fn supervisor_loop<F: Fn()>(
                     }
                 }
                 *active_plan = None;
+                if let Some(mut dns) = dns_shield.take() {
+                    dns.stop();
+                }
                 let baseline_report = run_full_probe(&cfg.targets, Duration::from_secs(2));
                 let diag_reason = if cfg.all_relays().is_empty() && cfg.mode != BypassMode::DirectDpiOnly {
                     format!(
@@ -382,6 +434,7 @@ fn supervisor_loop<F: Fn()>(
     if desired_connected {
         desired_connected = connect_and_tune(
             &mut engine,
+            &mut dns_shield,
             &mut cfg,
             &mut active_plan,
             false,
@@ -405,6 +458,9 @@ fn supervisor_loop<F: Fn()>(
             Ok(cmd) => match cmd {
                 SupervisorCmd::Shutdown => {
                     engine.stop();
+                    if let Some(mut dns) = dns_shield.take() {
+                        dns.stop();
+                    }
                     break;
                 }
                 SupervisorCmd::Toggle => {
@@ -412,6 +468,9 @@ fn supervisor_loop<F: Fn()>(
                         desired_connected = false;
                         active_plan = None;
                         engine.stop();
+                        if let Some(mut dns) = dns_shield.take() {
+                            dns.stop();
+                        }
                         push_snapshot(
                             &snapshot,
                             &notify,
@@ -429,6 +488,7 @@ fn supervisor_loop<F: Fn()>(
                     } else {
                         desired_connected = connect_and_tune(
                             &mut engine,
+                            &mut dns_shield,
                             &mut cfg,
                             &mut active_plan,
                             false,
@@ -441,9 +501,10 @@ fn supervisor_loop<F: Fn()>(
                 SupervisorCmd::SetMode(new_mode) => {
                     cfg.mode = new_mode;
                     let _ = cfg.save(&paths.config_path);
-                    if desired_connected || new_mode == BypassMode::DirectDpiOnly || new_mode == BypassMode::CustomRelay {
+                    if desired_connected {
                         desired_connected = connect_and_tune(
                             &mut engine,
+                            &mut dns_shield,
                             &mut cfg,
                             &mut active_plan,
                             false,
@@ -476,6 +537,7 @@ fn supervisor_loop<F: Fn()>(
                     let _ = cfg.save(&paths.config_path);
                     desired_connected = connect_and_tune(
                         &mut engine,
+                        &mut dns_shield,
                         &mut cfg,
                         &mut active_plan,
                         true,
@@ -493,6 +555,7 @@ fn supervisor_loop<F: Fn()>(
                     if desired_connected {
                         desired_connected = connect_and_tune(
                             &mut engine,
+                            &mut dns_shield,
                             &mut cfg,
                             &mut active_plan,
                             false,
@@ -520,6 +583,7 @@ fn supervisor_loop<F: Fn()>(
                 SupervisorCmd::RetuneNow => {
                     desired_connected = connect_and_tune(
                         &mut engine,
+                        &mut dns_shield,
                         &mut cfg,
                         &mut active_plan,
                         false,
@@ -531,6 +595,7 @@ fn supervisor_loop<F: Fn()>(
                 SupervisorCmd::BenchmarkBestRoute => {
                     desired_connected = connect_and_tune(
                         &mut engine,
+                        &mut dns_shield,
                         &mut cfg,
                         &mut active_plan,
                         true,
@@ -652,6 +717,7 @@ fn supervisor_loop<F: Fn()>(
                 if !engine.is_running() {
                     desired_connected = connect_and_tune(
                         &mut engine,
+                        &mut dns_shield,
                         &mut cfg,
                         &mut active_plan,
                         false,
@@ -660,6 +726,7 @@ fn supervisor_loop<F: Fn()>(
                     );
                     last_probe_at = Instant::now();
                 } else if last_probe_at.elapsed() >= interval {
+                    let _ = ensure_dns_shield_if_needed(&mut dns_shield, &paths.data_dir);
                     let report = run_full_probe(&cfg.targets, Duration::from_secs(3));
                     let lat = measure_latency_for_cfg(&cfg);
                     last_probe_at = Instant::now();
@@ -669,14 +736,19 @@ fn supervisor_loop<F: Fn()>(
                         } else {
                             TrayStatusKind::Warning
                         };
+                        let active_label = if dns_shield.is_some() {
+                            format!("{} + DNS Shield", engine.active_label())
+                        } else {
+                            engine.active_label().to_string()
+                        };
                         push_snapshot(
                             &snapshot,
                             &notify,
                             status_kind,
                             true,
-                            format!("Connected: {}", engine.active_label()),
+                            format!("Connected: {active_label}"),
                             report.summary(),
-                            engine.active_label().to_string(),
+                            active_label,
                             Some(report),
                             Some(lat),
                             last_valorant_active,
@@ -686,6 +758,7 @@ fn supervisor_loop<F: Fn()>(
                     } else {
                         desired_connected = connect_and_tune(
                             &mut engine,
+                            &mut dns_shield,
                             &mut cfg,
                             &mut active_plan,
                             false,
@@ -697,6 +770,9 @@ fn supervisor_loop<F: Fn()>(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 engine.stop();
+                if let Some(mut dns) = dns_shield.take() {
+                    dns.stop();
+                }
                 break;
             }
         }

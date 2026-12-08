@@ -8,7 +8,9 @@ use crate::ui::{refresh_main_window, show_main_window};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
@@ -53,6 +55,7 @@ const ID_MODE_DIRECT_DPI: usize = 2005;
 struct TrayState {
     tx: Sender<SupervisorCmd>,
     snapshot: SnapshotHandle,
+    cancel_tuning: Arc<AtomicBool>,
     paths: AppPaths,
     qbit_port: u16,
     main_hwnd: HWND,
@@ -327,7 +330,11 @@ fn show_context_menu(hwnd: HWND, state: &TrayState) {
                 show_main_window(state.main_hwnd);
             }
             ID_TOGGLE => {
-                let _ = state.tx.send(SupervisorCmd::Toggle);
+                if snap.status == TrayStatusKind::Tuning {
+                    state.cancel_tuning.store(true, Ordering::Relaxed);
+                } else {
+                    let _ = state.tx.send(SupervisorCmd::Toggle);
+                }
             }
             ID_RETUNE => {
                 let _ = state.tx.send(SupervisorCmd::RetuneNow);
@@ -499,6 +506,7 @@ pub fn run_tray_loop(
     main_hwnd: HWND,
     tx: Sender<SupervisorCmd>,
     snapshot: SnapshotHandle,
+    cancel_tuning: Arc<AtomicBool>,
     paths: AppPaths,
     qbit_port: u16,
 ) {
@@ -506,6 +514,7 @@ pub fn run_tray_loop(
     let state = Box::new(TrayState {
         tx,
         snapshot,
+        cancel_tuning,
         paths,
         qbit_port,
         main_hwnd,

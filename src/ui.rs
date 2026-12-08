@@ -13,7 +13,9 @@ use crate::tuner::RouteBenchmarkStatus;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -113,6 +115,7 @@ impl HitRegion {
 pub struct MainWindowState {
     tx: Sender<SupervisorCmd>,
     snapshot: SnapshotHandle,
+    cancel_tuning: Arc<AtomicBool>,
     paths: AppPaths,
     qbit_port: u16,
     tray_hwnd: HWND,
@@ -1358,7 +1361,16 @@ unsafe fn handle_click(hwnd: HWND, state: &mut MainWindowState, px: f32, py: f32
             }
         }
         UiAction::ToggleConnect => {
-            let _ = state.tx.send(SupervisorCmd::Toggle);
+            let is_tuning = state
+                .snapshot
+                .lock()
+                .map(|s| s.status == TrayStatusKind::Tuning)
+                .unwrap_or(false);
+            if is_tuning {
+                state.cancel_tuning.store(true, Ordering::Relaxed);
+            } else {
+                let _ = state.tx.send(SupervisorCmd::Toggle);
+            }
         }
         UiAction::ToggleModeDropdown => {
             state.mode_dropdown_open = !state.mode_dropdown_open;
@@ -1564,6 +1576,7 @@ unsafe extern "system" fn main_wnd_proc(
 pub fn create_main_window(
     tx: Sender<SupervisorCmd>,
     snapshot: SnapshotHandle,
+    cancel_tuning: Arc<AtomicBool>,
     paths: AppPaths,
     qbit_port: u16,
     tray_hwnd: HWND,
@@ -1622,6 +1635,7 @@ pub fn create_main_window(
         let state = Box::new(MainWindowState {
             tx,
             snapshot,
+            cancel_tuning,
             paths,
             qbit_port,
             tray_hwnd,
