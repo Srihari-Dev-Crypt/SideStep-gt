@@ -74,4 +74,47 @@ fn main() {
     );
     fs::write(out_path.join("embedded_assets.rs"), generated)
         .expect("failed to write embedded_assets.rs");
+
+    embed_windows_icon(Path::new(&manifest_dir), out_path);
+}
+
+fn embed_windows_icon(manifest_dir: &Path, out_path: &Path) {
+    let rc_path = manifest_dir.join("assets").join("app.rc");
+    let ico_path = manifest_dir.join("assets").join("sidestep-gt.ico");
+    println!("cargo:rerun-if-changed={}", rc_path.display());
+    println!("cargo:rerun-if-changed={}", ico_path.display());
+
+    if !rc_path.exists() || !ico_path.exists() {
+        return;
+    }
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "windows" {
+        return;
+    }
+
+    let res_obj = out_path.join("app_res.o");
+    let windres_candidates = [
+        "windres",
+        r"C:\Users\KIIT\scoop\apps\mingw\current\bin\windres.exe",
+    ];
+    for tool in windres_candidates {
+        if let Ok(status) = std::process::Command::new(tool)
+            .args([
+                "-i",
+                &rc_path.to_string_lossy(),
+                "-o",
+                &res_obj.to_string_lossy(),
+                "-O",
+                "coff",
+            ])
+            .status()
+        {
+            if status.success() && res_obj.exists() {
+                println!("cargo:rustc-link-arg-bin=sidestep-gt={}", res_obj.display());
+                return;
+            }
+        }
+    }
+    println!("cargo:warning=windres not found; executable icon resource skipped.");
 }

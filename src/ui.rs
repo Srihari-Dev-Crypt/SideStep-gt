@@ -38,11 +38,12 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, IDC_ARROW,
-    IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    GetWindowLongPtrW, LoadCursorW, LoadImageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON,
+    SM_CXSMICON, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 const WIN_WIDTH: i32 = 880;
@@ -1586,13 +1587,31 @@ pub fn create_main_window(
         let hinstance = GetModuleHandleW(ptr::null());
         let class_name = to_wide("SidestepGTMainWindow");
         let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+        let big_sz = GetSystemMetrics(SM_CXICON).max(32);
+        let small_sz = GetSystemMetrics(SM_CXSMICON).max(16);
+        let hicon_big = LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            big_sz,
+            big_sz,
+            LR_DEFAULTCOLOR,
+        );
+        let hicon_small = LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            small_sz,
+            small_sz,
+            LR_DEFAULTCOLOR,
+        );
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(main_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: ptr::null_mut(),
+            hIcon: hicon_big,
             hCursor: cursor,
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
@@ -1622,6 +1641,13 @@ pub fn create_main_window(
         );
         if hwnd.is_null() {
             return Err("Failed to create main UI window".to_string());
+        }
+
+        if !hicon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, hicon_big as isize);
+        }
+        if !hicon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, hicon_small as isize);
         }
 
         let dark: i32 = 1;

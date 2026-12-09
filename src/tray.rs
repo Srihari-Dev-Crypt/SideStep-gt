@@ -110,18 +110,55 @@ fn make_solid_dot_icon(r: u8, g: u8, b: u8) -> HICON {
 
     for y in 0..H {
         for x in 0..W {
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let dist = (dx * dx + dy * dy).sqrt();
             let idx = ((y * W + x) * 4) as usize;
-            if dist <= 6.8 {
-                let border = dist > 5.4;
-                let (pr, pg, pb) = if border {
-                    (255u8, 255u8, 255u8)
-                } else {
+
+            // Bottom-right status dot badge (center 12.2, 12.2)
+            let ddx = x as f32 - 12.2;
+            let ddy = y as f32 - 12.2;
+            let dot_dist = (ddx * ddx + ddy * ddy).sqrt();
+
+            // Shield glyph inside 16x16 grid
+            let in_squircle = !((x == 0 || x == 15) && (y == 0 || y == 15));
+            let shield_half_w = if y <= 3 {
+                5.5
+            } else if y <= 8 {
+                5.2 - (y - 3) as f32 * 0.15
+            } else {
+                (4.4 - (y - 8) as f32 * 0.72).max(0.0)
+            };
+            let cx = x as f32 - 7.5;
+            let in_shield = (2..=13).contains(&y) && cx.abs() <= shield_half_w;
+            let in_bolt = matches!(
+                (x, y),
+                (8, 4) | (7, 5) | (8, 5) | (6, 6) | (7, 6) | (6, 7) | (7, 7) | (8, 7) | (9, 7) | (7, 8) | (8, 8) | (7, 9) | (6, 10)
+            );
+
+            if dot_dist <= 3.3 {
+                let (pr, pg, pb) = if dot_dist <= 2.3 {
                     (r, g, b)
+                } else {
+                    (14, 18, 28)
                 };
-                // BGRA byte order for CreateIcon color bitmap
+                color[idx] = pb;
+                color[idx + 1] = pg;
+                color[idx + 2] = pr;
+                color[idx + 3] = 255;
+            } else if in_squircle {
+                let (pr, pg, pb) = if in_bolt {
+                    (255u8, 255u8, 255u8)
+                } else if in_shield {
+                    // Warm orange-to-amber gradient vertically across shield
+                    let t = ((y - 2) as f32 / 11.0).clamp(0.0, 1.0);
+                    (
+                        249u8,
+                        (165.0 - t * 65.0) as u8,
+                        (38.0 - t * 20.0) as u8,
+                    )
+                } else if x == 0 || x == 15 || y == 0 || y == 15 {
+                    (46u8, 62u8, 92u8)
+                } else {
+                    (15u8, 22u8, 36u8)
+                };
                 color[idx] = pb;
                 color[idx + 1] = pg;
                 color[idx + 2] = pr;
